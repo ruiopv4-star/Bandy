@@ -1,0 +1,1427 @@
+--[[
+  Bendy and the Ink Machine — Toolkit (เขียนจากดัมพ์เกม)
+  1) NPC     : ดึง NPC ทั้งหมดมาเรียงตรงหน้า แล้วปล่อย / ส่งกลับที่เดิม
+  2) จับของ  : แตะเพื่อจับของที่ขยับได้ (รวมของที่ถูกเสกออกมา + NPC) แล้วเคลื่อนที่/วางได้
+  3) Hitbox  : ขยายอาวุธระยะประชิด + กระสุน/วัตถุที่ยิงหรือเสกออกมา (+ ลำตัวเราแบบเลือกได้)
+
+  ข้อมูลจากดัมพ์: NPC เป็นโมเดลที่มี Attribute NPCFaction (เช่น "bendyfaction") และ Humanoid
+  ชิ้นส่วนไม่ Anchored จึงมีโอกาสที่คนอื่นเห็นตามถ้าเราเป็น network owner
+  (ดูบรรทัดสถานะในแต่ละหน้า)  มือถือ: ปุ่มลอยที่ขอบซ้าย ลากย้ายได้
+]]
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+local CoreGui = game:GetService("CoreGui")
+
+local LP = Players.LocalPlayer
+local env = (getgenv and getgenv()) or _G
+
+if env.__BENDY_TK_CLEANUP then
+    pcall(env.__BENDY_TK_CLEANUP)
+    env.__BENDY_TK_CLEANUP = nil
+end
+
+local cleanup
+local alive = true
+local conns = {}
+local function keep(c)
+    conns[#conns + 1] = c
+    return c
+end
+
+------------------------------------------------------------------
+-- SETTINGS
+------------------------------------------------------------------
+local FILE = "Bendy_Toolkit.json"
+local DEFAULTS = {
+    -- NPC
+    PullDist = 14,
+    PullGap = 1.5,
+    PullMax = 40,
+    PullFreeze = true,
+    -- Grab
+    Grab = false,
+    GrabDist = 12,
+    GrabRange = 200,
+    GrabAssist = true,
+    GrabAnchored = false,
+    GrabIncludeNpc = true,
+    GrabTapPlace = true,
+    GrabClaim = true,
+    -- Hitbox
+    MeleeOn = false,
+    MeleeMult = 2.0,
+    ProjOn = false,
+    ProjMult = 2.0,
+    ProjWindow = 2.0,
+    BodyOn = false,
+    BodyMult = 1.5,
+    ShowBox = false,
+    MaxDim = 40,
+}
+local VOLATILE = { Grab = true, BodyOn = true }
+
+local CFG = {}
+for k, v in pairs(DEFAULTS) do
+    CFG[k] = v
+end
+pcall(function()
+    if isfile and readfile and isfile(FILE) then
+        local data = HttpService:JSONDecode(readfile(FILE))
+        for k, v in pairs(data) do
+            if DEFAULTS[k] ~= nil and not VOLATILE[k] and type(v) == type(DEFAULTS[k]) then
+                CFG[k] = v
+            end
+        end
+    end
+end)
+
+local saveQueued = false
+local function queueSave()
+    if saveQueued then
+        return
+    end
+    saveQueued = true
+    task.delay(1.2, function()
+        saveQueued = false
+        pcall(function()
+            if writefile then
+                local data = {}
+                for k, v in pairs(CFG) do
+                    if not VOLATILE[k] then
+                        data[k] = v
+                    end
+                end
+                writefile(FILE, HttpService:JSONEncode(data))
+            end
+        end)
+    end)
+end
+
+local listeners = {}
+local function sub(key, fn)
+    listeners[key] = listeners[key] or {}
+    table.insert(listeners[key], fn)
+end
+local sideEffects = {} -- key -> fn(value)
+local function set(key, val)
+    if CFG[key] == val then
+        return
+    end
+    CFG[key] = val
+    for _, fn in ipairs(listeners[key] or {}) do
+        pcall(fn, val)
+    end
+    if sideEffects[key] then
+        pcall(sideEffects[key], val)
+    end
+    queueSave()
+end
+
+------------------------------------------------------------------
+-- HELPERS
+------------------------------------------------------------------
+local function myParts()
+    local ch = LP.Character
+    if not ch then
+        return nil, nil, nil
+    end
+    return ch, ch:FindFirstChildOfClass("Humanoid"), ch:FindFirstChild("HumanoidRootPart")
+end
+
+local function inPlayerChar(inst)
+    local cur = inst
+    while cur and cur ~= workspace do
+        if cur:IsA("Model") and Players:GetPlayerFromCharacter(cur) then
+            return true
+        end
+        cur = cur.Parent
+    end
+    return false
+end
+
+local function rootOf(model)
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    if hum and hum.RootPart then
+        return hum.RootPart
+    end
+    return model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart or model:FindFirstChildWhichIsA("BasePart", true)
+end
+
+-- NPC = โมเดลที่ไม่ใช่ผู้เล่น และมี Attribute NPCFaction หรือมี Humanoid ตรง ๆ
+local function isNpcModel(m)
+    if not m:IsA("Model") or m == LP.Character or Players:GetPlayerFromCharacter(m) then
+        return false
+    end
+    if m:GetAttribute("NPCFaction") ~= nil then
+        return true
+    end
+    return m:FindFirstChildOfClass("Humanoid") ~= nil
+end
+
+local function boostSimRadius()
+    pcall(function()
+        if sethiddenproperty then
+            sethiddenproperty(LP, "SimulationRadius", 1e9)
+            sethiddenproperty(LP, "MaxSimulationRadius", 1e9)
+        end
+    end)
+    pcall(function()
+        LP.MaximumSimulationRadius = 1e9
+    end)
+end
+
+local function groundPoint(pos, ignore, fallbackY)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = ignore
+    local res = workspace:Raycast(pos + Vector3.new(0, 4, 0), Vector3.new(0, -60, 0), params)
+    if res then
+        return res.Position
+    end
+    if fallbackY then
+        return Vector3.new(pos.X, fallbackY, pos.Z)
+    end
+    return pos
+end
+
+-- ระยะจากจุดอ้างอิงถึงจุดต่ำสุดของชิ้นส่วน (ให้วางเท้าบนพื้นพอดี)
+local function computeFeet(parts, originY)
+    local lowest = originY
+    for _, p in ipairs(parts) do
+        local cf, s = p.CFrame, p.Size
+        local hy = (math.abs(cf.RightVector.Y) * s.X + math.abs(cf.UpVector.Y) * s.Y + math.abs(cf.LookVector.Y) * s.Z) / 2
+        lowest = math.min(lowest, p.Position.Y - hy)
+    end
+    return math.max(originY - lowest, 0)
+end
+
+-- network owner: ตัวที่ไม่ Anchored เท่านั้นที่ client ยึดได้
+local function ownerState(parts)
+    local root, bestVol = nil, 0
+    for _, p in ipairs(parts) do
+        if p.Parent and not p.Anchored then
+            local v = p.Size.X * p.Size.Y * p.Size.Z
+            if v > bestVol then
+                root, bestVol = p, v
+            end
+        end
+    end
+    if not root then
+        return "anchored"
+    end
+    if not isnetworkowner then
+        return "unknown"
+    end
+    local ok, own = pcall(isnetworkowner, root)
+    if not ok then
+        return "unknown"
+    end
+    return own and "owner" or "notowner"
+end
+
+local OWN_TEXT = {
+    anchored = "Anchored → เห็นเฉพาะเครื่องเรา",
+    owner = "เป็น owner ✓ คนอื่นเห็นตาม",
+    notowner = "ไม่ใช่ owner → เห็นเฉพาะเครื่องเรา",
+    unknown = "ไม่ทราบสิทธิ์ (ไม่มี isnetworkowner)",
+}
+
+------------------------------------------------------------------
+-- 1) ดึง NPC ทั้งหมดมาตรงหน้า / ปล่อย
+------------------------------------------------------------------
+local pull = { active = false, items = {}, status = "ยังไม่ได้ดึง", own = { owner = 0, notowner = 0, anchored = 0, unknown = 0 } }
+
+local function restoreItem(it)
+    local r = it.restore
+    if r and r.hum and r.hum.Parent then
+        pcall(function()
+            r.hum.WalkSpeed = r.ws
+            r.hum.PlatformStand = r.ps
+            r.hum.AutoRotate = r.ar
+        end)
+    end
+    for part, was in pairs(it.collide) do
+        if part.Parent then
+            pcall(function()
+                part.CanCollide = was
+            end)
+        end
+    end
+end
+
+local function releasePull(returnHome)
+    for _, it in ipairs(pull.items) do
+        if returnHome and it.model.Parent then
+            pcall(function()
+                it.model:PivotTo(it.home)
+            end)
+        end
+        restoreItem(it)
+    end
+    local n = #pull.items
+    pull.items = {}
+    pull.active = false
+    pull.status = n > 0 and (returnHome and "ส่งกลับที่เดิมแล้ว" or "ปล่อยแล้ว") or pull.status
+end
+
+local function collectNpcs(hrp)
+    local list, seen = {}, {}
+    for _, d in ipairs(workspace:GetDescendants()) do
+        if d:IsA("Model") and not seen[d] and isNpcModel(d) then
+            local hum = d:FindFirstChildOfClass("Humanoid")
+            local root = rootOf(d)
+            if root and (not hum or hum.Health > 0) then
+                seen[d] = true
+                list[#list + 1] = { model = d, dist = (root.Position - hrp.Position).Magnitude }
+            end
+        end
+    end
+    table.sort(list, function(a, b)
+        return a.dist < b.dist
+    end)
+    return list
+end
+
+local function startPull()
+    releasePull(false)
+    local ch, _, hrp = myParts()
+    if not hrp then
+        pull.status = "ไม่พบตัวละครของเรา"
+        return
+    end
+    local list = collectNpcs(hrp)
+    if #list == 0 then
+        pull.status = "ไม่พบ NPC ในแมพ"
+        return
+    end
+    local n = math.min(#list, math.floor(CFG.PullMax))
+
+    local ignore = { ch }
+    for i = 1, n do
+        ignore[#ignore + 1] = list[i].model
+    end
+
+    local cam = workspace.CurrentCamera
+    local look = cam and cam.CFrame.LookVector or hrp.CFrame.LookVector
+    local fwd = Vector3.new(look.X, 0, look.Z)
+    if fwd.Magnitude < 0.01 then
+        local l2 = hrp.CFrame.LookVector
+        fwd = Vector3.new(l2.X, 0, l2.Z)
+    end
+    fwd = fwd.Unit
+    local right = Vector3.new(-fwd.Z, 0, fwd.X)
+
+    local items, cell = {}, 3
+    for i = 1, n do
+        local m = list[i].model
+        local it = { model = m, parts = {}, collide = {}, home = m:GetPivot() }
+        for _, d in ipairs(m:GetDescendants()) do
+            if d:IsA("BasePart") then
+                it.parts[#it.parts + 1] = d
+                it.collide[d] = d.CanCollide
+                d.CanCollide = false -- เฉพาะเครื่องเรา: กันชนกันเอง/ติดผนัง
+            end
+        end
+        local okE, ext = pcall(function()
+            return m:GetExtentsSize()
+        end)
+        if okE then
+            cell = math.max(cell, math.max(ext.X, ext.Z) + CFG.PullGap)
+        end
+        it.feet = computeFeet(it.parts, it.home.Position.Y)
+        local hum = m:FindFirstChildOfClass("Humanoid")
+        if hum and CFG.PullFreeze then
+            it.restore = { hum = hum, ws = hum.WalkSpeed, ps = hum.PlatformStand, ar = hum.AutoRotate }
+            hum.WalkSpeed = 0
+            hum.PlatformStand = true
+            hum.AutoRotate = false
+        end
+        items[#items + 1] = it
+    end
+
+    local cols = math.max(1, math.ceil(math.sqrt(n)))
+    for i, it in ipairs(items) do
+        local idx = i - 1
+        local r = math.floor(idx / cols)
+        local c = idx % cols
+        local lateral = (c - (cols - 1) / 2) * cell
+        local dist = CFG.PullDist + r * cell
+        local p = hrp.Position + fwd * dist + right * lateral
+        local g = groundPoint(Vector3.new(p.X, hrp.Position.Y, p.Z), ignore, hrp.Position.Y - 3)
+        local base = g + Vector3.new(0, it.feet, 0)
+        it.cf = CFrame.lookAt(base, base - fwd) -- หันหน้าเข้าหาเรา
+    end
+
+    pull.items = items
+    pull.active = true
+    boostSimRadius()
+    pull.status = string.format("ดึง NPC %d ตัวมาตรงหน้าแล้ว (พบทั้งหมด %d)", n, #list)
+end
+
+local function pullPin()
+    if not pull.active then
+        return
+    end
+    for i = #pull.items, 1, -1 do
+        local it = pull.items[i]
+        local m = it.model
+        if not m.Parent then
+            table.remove(pull.items, i)
+        else
+            local hum = m:FindFirstChildOfClass("Humanoid")
+            if hum and hum.Health <= 0 then
+                restoreItem(it)
+                table.remove(pull.items, i)
+            else
+                m:PivotTo(it.cf)
+                for _, p in ipairs(it.parts) do
+                    if p.Parent and not p.Anchored then
+                        p.AssemblyLinearVelocity = Vector3.zero
+                        p.AssemblyAngularVelocity = Vector3.zero
+                    end
+                end
+            end
+        end
+    end
+    if #pull.items == 0 then
+        pull.active = false
+        pull.status = "NPC ที่ดึงมาหมดแล้ว"
+    end
+end
+
+local lastPullTick = 0
+local function pullTick()
+    if not pull.active then
+        return
+    end
+    local now = os.clock()
+    if now - lastPullTick < 0.5 then
+        return
+    end
+    lastPullTick = now
+    boostSimRadius()
+    local c = { owner = 0, notowner = 0, anchored = 0, unknown = 0 }
+    for _, it in ipairs(pull.items) do
+        local s = ownerState(it.parts)
+        c[s] = c[s] + 1
+    end
+    pull.own = c
+end
+
+local function pullStatusText()
+    if not pull.active then
+        return pull.status
+    end
+    local c = pull.own
+    return string.format("%s · owner ✓ %d · ไม่ใช่ owner %d · Anchored %d", pull.status, c.owner, c.notowner, c.anchored)
+end
+
+------------------------------------------------------------------
+-- 2) จับของที่ขยับได้ (รวมของที่ถูกเสก + NPC)
+------------------------------------------------------------------
+local grab = {
+    kind = nil, inst = nil, parts = {}, collide = {}, restore = nil, conn = nil,
+    goal = nil, feet = 0, mode = "carry", placed = nil, last = nil, claimUntil = nil, own = "unknown",
+}
+local grabStatus = "ปิดอยู่"
+local GRAB_ASSIST_PX = 90
+
+local function releaseGrab()
+    local r = grab.restore
+    if r and r.hum and r.hum.Parent then
+        pcall(function()
+            r.hum.WalkSpeed = r.ws
+            r.hum.PlatformStand = r.ps
+            r.hum.AutoRotate = r.ar
+        end)
+    end
+    for part, was in pairs(grab.collide) do
+        if part.Parent then
+            pcall(function()
+                part.CanCollide = was
+            end)
+        end
+    end
+    if grab.conn then
+        pcall(function()
+            grab.conn:Disconnect()
+        end)
+    end
+    grab.kind, grab.inst, grab.restore, grab.conn = nil, nil, nil, nil
+    grab.parts, grab.collide = {}, {}
+    grab.goal, grab.placed, grab.last, grab.claimUntil = nil, nil, nil, nil
+    grab.mode, grab.own = "carry", "unknown"
+end
+
+local function addGrabPart(p)
+    if not p:IsA("BasePart") or grab.collide[p] ~= nil then
+        return
+    end
+    grab.parts[#grab.parts + 1] = p
+    grab.collide[p] = p.CanCollide
+    p.CanCollide = false
+end
+
+-- ตัดสินว่าชิ้นส่วนที่แตะ "จับอะไร": NPC ทั้งตัว หรือกลุ่มชิ้นส่วนที่เชื่อมกัน
+local function classifyPart(part)
+    if part:IsA("Terrain") or inPlayerChar(part) then
+        return nil
+    end
+    if CFG.GrabIncludeNpc then
+        local cur = part
+        while cur and cur ~= workspace do
+            if cur:IsA("Model") and isNpcModel(cur) then
+                return "model", cur
+            end
+            cur = cur.Parent
+        end
+    end
+    local rp = part:GetRootPart() or part
+    if rp.Anchored and not CFG.GrabAnchored then
+        return nil
+    end
+    if rp.Size.Magnitude > 80 then
+        return nil -- กันของใหญ่/ตัวแมพ
+    end
+    return "part", rp
+end
+
+local function ignoreList()
+    local list = {}
+    if LP.Character then
+        list[#list + 1] = LP.Character
+    end
+    if grab.inst then
+        list[#list + 1] = grab.inst
+    end
+    return list
+end
+
+local partCache, partAt = {}, 0
+local function grabbableParts()
+    if os.clock() - partAt < 1.5 then
+        return partCache
+    end
+    partAt = os.clock()
+    local list = {}
+    for _, d in ipairs(workspace:GetDescendants()) do
+        if d:IsA("BasePart") and not d.Anchored and d.Transparency < 0.95 and d.Size.Magnitude < 80 and not inPlayerChar(d) then
+            list[#list + 1] = d
+        end
+    end
+    partCache = list
+    return list
+end
+
+-- ช่วยเล็ง: แตะใกล้ของที่ขยับได้ (รัศมีพิกเซล) ก็จับได้ เหมาะกับกระสุน/ของเล็ก ๆ บนมือถือ
+local function screenAssist(screenPos)
+    local cam = workspace.CurrentCamera
+    if not cam then
+        return nil, nil
+    end
+    local _, _, hrp = myParts()
+    local best, bestPx = nil, GRAB_ASSIST_PX
+    for _, p in ipairs(grabbableParts()) do
+        if p.Parent and (not hrp or (p.Position - hrp.Position).Magnitude <= CFG.GrabRange) then
+            local sp, onScreen = cam:WorldToScreenPoint(p.Position)
+            if onScreen and sp.Z > 0 then
+                local d = (Vector2.new(sp.X, sp.Y) - screenPos).Magnitude
+                if d < bestPx then
+                    best, bestPx = p, d
+                end
+            end
+        end
+    end
+    if best then
+        local kind, inst = classifyPart(best)
+        if kind then
+            return kind, inst, best.Position
+        end
+    end
+    return nil, nil, nil
+end
+
+local function pickAt(screenPos)
+    local cam = workspace.CurrentCamera
+    if not cam then
+        return nil, nil, nil
+    end
+    local ray = cam:ScreenPointToRay(screenPos.X, screenPos.Y)
+    local ignore = ignoreList()
+    local dir = ray.Direction * CFG.GrabRange
+    local hitPos = nil
+    for _ = 1, 12 do
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        params.FilterDescendantsInstances = ignore
+        local res = workspace:Raycast(ray.Origin, dir, params)
+        if not res then
+            break
+        end
+        local kind, inst = classifyPart(res.Instance)
+        if kind then
+            return kind, inst, res.Position
+        end
+        if res.Instance.Transparency >= 0.95 then
+            ignore[#ignore + 1] = res.Instance
+        else
+            hitPos = res.Position
+            break
+        end
+    end
+    if CFG.GrabAssist and not grab.inst then
+        local kind, inst, pos = screenAssist(screenPos)
+        if kind then
+            return kind, inst, pos
+        end
+    end
+    return nil, nil, hitPos
+end
+
+local function startGrab(kind, inst)
+    if grab.inst == inst then
+        return
+    end
+    local _, _, hrp = myParts()
+    local probe
+    if kind == "model" then
+        probe = rootOf(inst)
+    else
+        probe = inst
+    end
+    if not probe then
+        grabStatus = "ไม่พบชิ้นส่วนให้จับ"
+        return
+    end
+    if hrp and (probe.Position - hrp.Position).Magnitude > CFG.GrabRange then
+        grabStatus = "ไกลเกินระยะจับ"
+        return
+    end
+    releaseGrab()
+    grab.kind, grab.inst, grab.mode = kind, inst, "carry"
+    local originY
+    if kind == "model" then
+        for _, d in ipairs(inst:GetDescendants()) do
+            addGrabPart(d)
+        end
+        grab.conn = inst.DescendantAdded:Connect(addGrabPart)
+        originY = inst:GetPivot().Position.Y
+        local hum = inst:FindFirstChildWhichIsA("Humanoid", true)
+        if hum then
+            grab.restore = { hum = hum, ws = hum.WalkSpeed, ps = hum.PlatformStand, ar = hum.AutoRotate }
+            hum.WalkSpeed = 0
+            hum.PlatformStand = true
+            hum.AutoRotate = false
+        end
+    else
+        local okC, connected = pcall(function()
+            return inst:GetConnectedParts(true)
+        end)
+        if okC and #connected > 0 then
+            for _, p in ipairs(connected) do
+                addGrabPart(p)
+            end
+        else
+            addGrabPart(inst)
+        end
+        originY = inst.Position.Y
+    end
+    grab.feet = computeFeet(grab.parts, originY)
+    boostSimRadius()
+    grab.claimUntil = CFG.GrabClaim and (os.clock() + 1.5) or nil
+    grabStatus = "จับแล้ว"
+end
+
+local function placeAt(pos)
+    if not grab.inst then
+        return
+    end
+    grab.mode = "placed"
+    grab.placed = groundPoint(pos, ignoreList(), pos.Y)
+end
+
+local function dropHere()
+    if grab.inst and grab.last then
+        grab.mode = "placed"
+        grab.placed = grab.last
+    end
+end
+
+local function applyGrabPin()
+    local inst = grab.inst
+    if not (inst and inst.Parent and grab.goal) then
+        return
+    end
+    local pos = grab.goal + Vector3.new(0, grab.feet, 0)
+    if grab.kind == "model" then
+        inst:PivotTo(CFrame.new(pos) * inst:GetPivot().Rotation)
+    else
+        inst.CFrame = CFrame.new(pos) * inst.CFrame.Rotation
+    end
+    for _, p in ipairs(grab.parts) do
+        if p.Parent and not p.Anchored then
+            p.AssemblyLinearVelocity = Vector3.zero
+            p.AssemblyAngularVelocity = Vector3.zero
+        end
+    end
+end
+
+local function holdStep()
+    local inst = grab.inst
+    if not inst then
+        return
+    end
+    if not inst.Parent then
+        grabStatus = "ของที่จับหายไปแล้ว"
+        releaseGrab()
+        return
+    end
+    if grab.mode == "placed" and grab.placed then
+        grab.goal = grab.placed
+    elseif grab.claimUntil and grab.own ~= "anchored" then
+        local _, _, hrp = myParts()
+        if not hrp then
+            return
+        end
+        grab.goal = groundPoint(hrp.Position + hrp.CFrame.LookVector * 5, ignoreList(), hrp.Position.Y - 3)
+    else
+        local cam = workspace.CurrentCamera
+        if not cam then
+            return
+        end
+        local vp = cam.ViewportSize
+        local ray = cam:ViewportPointToRay(vp.X / 2, vp.Y / 2)
+        local target = ray.Origin + ray.Direction * CFG.GrabDist
+        grab.goal = groundPoint(target, ignoreList(), target.Y)
+        grab.last = grab.goal
+    end
+    applyGrabPin()
+end
+
+local lastGrabBoost, lastGrabOwn = 0, 0
+local function grabTick()
+    if not grab.inst then
+        return
+    end
+    local now = os.clock()
+    if now - lastGrabBoost > 0.5 then
+        lastGrabBoost = now
+        boostSimRadius()
+    end
+    if now - lastGrabOwn > 0.25 then
+        lastGrabOwn = now
+        grab.own = ownerState(grab.parts)
+        if grab.claimUntil and (now > grab.claimUntil or grab.own == "owner") then
+            grab.claimUntil = nil
+        end
+    end
+end
+
+local function grabStatusText()
+    if not CFG.Grab then
+        return "ปิดอยู่ (เปิดโหมดจับ แล้วแตะที่ของ)"
+    end
+    local inst = grab.inst
+    if not inst then
+        return grabStatus ~= "ปิดอยู่" and grabStatus or "แตะที่ของ/NPC เพื่อจับ"
+    end
+    local own = OWN_TEXT[grab.own] or OWN_TEXT.unknown
+    if grab.claimUntil and grab.own ~= "anchored" and grab.own ~= "owner" then
+        own = "กำลังแย่ง owner… · " .. own
+    end
+    return string.format("%s: %s · %s", grab.mode == "placed" and "ล็อกไว้" or "ถืออยู่", inst.Name, own)
+end
+
+-- ของที่เพิ่งถูกเสก/สร้างขึ้น (กระสุน ของที่ spawn) เก็บไว้ให้กดจับล่าสุดได้
+local recent = {}
+local function pushRecent(d)
+    recent[#recent + 1] = { part = d, t = os.clock() }
+    if #recent > 120 then
+        table.remove(recent, 1)
+    end
+end
+
+local function grabLatest()
+    local _, _, hrp = myParts()
+    local now = os.clock()
+    for i = #recent, 1, -1 do
+        local r = recent[i]
+        if now - r.t > 20 then
+            break
+        end
+        local p = r.part
+        if p.Parent and p.Transparency < 0.95 and (not hrp or (p.Position - hrp.Position).Magnitude <= CFG.GrabRange) then
+            local kind, inst = classifyPart(p)
+            if kind then
+                startGrab(kind, inst)
+                return
+            end
+        end
+    end
+    grabStatus = "ไม่พบของที่เพิ่งเสก (ภายใน 20 วินาที)"
+end
+
+keep(UIS.InputBegan:Connect(function(input, processed)
+    if processed or not CFG.Grab then
+        return
+    end
+    local t = input.UserInputType
+    if t ~= Enum.UserInputType.Touch and t ~= Enum.UserInputType.MouseButton1 then
+        return
+    end
+    local kind, inst, pos = pickAt(input.Position)
+    if kind then
+        startGrab(kind, inst)
+    elseif grab.inst and CFG.GrabTapPlace and pos then
+        placeAt(pos)
+    end
+end))
+
+sideEffects.Grab = function(v)
+    if not v then
+        releaseGrab()
+    end
+end
+
+------------------------------------------------------------------
+-- 3) ขยาย Hitbox: อาวุธระยะประชิด / กระสุน-วัตถุที่เสก / ลำตัว
+------------------------------------------------------------------
+local scaled = setmetatable({}, { __mode = "k" }) -- part -> { orig, cur, kind, box }
+
+local function boxFor(part, rec)
+    if CFG.ShowBox then
+        if not rec.box or not rec.box.Parent then
+            local b = Instance.new("SelectionBox")
+            b.Adornee = part
+            b.Color3 = rec.kind == "proj" and Color3.fromRGB(255, 170, 60) or (rec.kind == "body" and Color3.fromRGB(90, 170, 255) or Color3.fromRGB(255, 80, 80))
+            b.LineThickness = 0.03
+            b.SurfaceTransparency = 1
+            b.Parent = part
+            rec.box = b
+        end
+    elseif rec.box then
+        pcall(function()
+            rec.box:Destroy()
+        end)
+        rec.box = nil
+    end
+end
+
+local function setScale(part, vec, kind)
+    local rec = scaled[part]
+    if not rec then
+        rec = { orig = part.Size, kind = kind }
+        scaled[part] = rec
+    end
+    local o = rec.orig
+    local mx = CFG.MaxDim
+    local n = Vector3.new(math.min(o.X * vec.X, mx), math.min(o.Y * vec.Y, mx), math.min(o.Z * vec.Z, mx))
+    rec.cur = n
+    if part.Size ~= n then
+        pcall(function()
+            part.Size = n
+        end)
+    end
+    boxFor(part, rec)
+end
+
+local function restoreScale(part, rec)
+    if rec.box then
+        pcall(function()
+            rec.box:Destroy()
+        end)
+    end
+    if part.Parent then
+        pcall(function()
+            part.Size = rec.orig
+        end)
+    end
+    scaled[part] = nil
+end
+
+local function restoreAllScale()
+    for part, rec in pairs(scaled) do
+        restoreScale(part, rec)
+    end
+end
+
+local lastFire = 0
+keep(UIS.InputBegan:Connect(function(input)
+    local t = input.UserInputType
+    if t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.Touch or t == Enum.UserInputType.Keyboard then
+        local ch = LP.Character
+        if ch and ch:FindFirstChildOfClass("Tool") then
+            lastFire = os.clock()
+        end
+    end
+end))
+
+local function creatorIsMe(part)
+    local function check(inst)
+        if not inst then
+            return false
+        end
+        local v = inst:FindFirstChild("creator") or inst:FindFirstChild("Creator")
+        if v and v:IsA("ObjectValue") and (v.Value == LP or v.Value == LP.Character) then
+            return true
+        end
+        local a = inst:GetAttribute("Creator")
+        return a ~= nil and (a == LP.Name or a == LP.UserId or a == LP.DisplayName)
+    end
+    return check(part) or check(part.Parent)
+end
+
+local function considerProjectile(d)
+    if not CFG.ProjOn or not d.Parent or d.Anchored or inPlayerChar(d) then
+        return
+    end
+    if d.Size.Magnitude > 40 then
+        return
+    end
+    local _, _, hrp = myParts()
+    if not creatorIsMe(d) then
+        if os.clock() - lastFire > CFG.ProjWindow then
+            return
+        end
+        if not hrp or (d.Position - hrp.Position).Magnitude > 35 then
+            return
+        end
+    end
+    setScale(d, Vector3.one * CFG.ProjMult, "proj")
+end
+
+keep(workspace.DescendantAdded:Connect(function(d)
+    if d:IsA("BasePart") then
+        pushRecent(d)
+        if CFG.ProjOn then
+            task.delay(0.03, function()
+                if alive then
+                    pcall(considerProjectile, d)
+                end
+            end)
+        end
+    end
+end))
+
+local lastHit = 0
+local function hitTick()
+    local now = os.clock()
+    if now - lastHit < 0.25 then
+        return
+    end
+    lastHit = now
+    local want = {}
+    local ch = LP.Character
+    if ch then
+        if CFG.MeleeOn then
+            for _, t in ipairs(ch:GetChildren()) do
+                if t:IsA("Tool") then
+                    for _, d in ipairs(t:GetDescendants()) do
+                        if d:IsA("BasePart") then
+                            want[d] = { Vector3.one * CFG.MeleeMult, "melee" }
+                        end
+                    end
+                end
+            end
+        end
+        if CFG.BodyOn then
+            local hrp = ch:FindFirstChild("HumanoidRootPart")
+            if hrp then
+                want[hrp] = { Vector3.new(CFG.BodyMult, 1, CFG.BodyMult), "body" }
+            end
+        end
+    end
+    for part, w in pairs(want) do
+        setScale(part, w[1], w[2])
+    end
+    for part, rec in pairs(scaled) do
+        if rec.kind == "proj" then
+            if CFG.ProjOn and part.Parent then
+                setScale(part, Vector3.one * CFG.ProjMult, "proj") -- อัปเดตตามสไลเดอร์
+            else
+                restoreScale(part, rec)
+            end
+        elseif not want[part] then
+            restoreScale(part, rec)
+        end
+    end
+end
+
+local function hitStatusText()
+    local melee, body, proj, projOwn = 0, 0, 0, 0
+    for part, rec in pairs(scaled) do
+        if rec.kind == "melee" then
+            melee = melee + 1
+        elseif rec.kind == "body" then
+            body = body + 1
+        elseif rec.kind == "proj" and part.Parent then
+            proj = proj + 1
+            if isnetworkowner then
+                local ok, own = pcall(isnetworkowner, part)
+                if ok and own then
+                    projOwn = projOwn + 1
+                end
+            end
+        end
+    end
+    return string.format("อาวุธ %d ชิ้น · ลำตัว %d · กระสุน/ของเสกที่ขยาย %d (เป็น owner %d)", melee, body, proj, projOwn)
+end
+
+sideEffects.ShowBox = function()
+    for part, rec in pairs(scaled) do
+        boxFor(part, rec)
+    end
+end
+
+------------------------------------------------------------------
+-- UI
+------------------------------------------------------------------
+local function pickParent()
+    if gethui then
+        local ok, h = pcall(gethui)
+        if ok and h then
+            return h
+        end
+    end
+    local ok2 = pcall(function()
+        return CoreGui.Name
+    end)
+    if ok2 then
+        return CoreGui
+    end
+    return LP:WaitForChild("PlayerGui")
+end
+
+local C = {
+    bg = Color3.fromRGB(22, 22, 28), title = Color3.fromRGB(32, 32, 42), row = Color3.fromRGB(36, 36, 46),
+    text = Color3.fromRGB(235, 235, 240), dim = Color3.fromRGB(150, 150, 165), accent = Color3.fromRGB(90, 170, 255),
+    on = Color3.fromRGB(70, 200, 110), off = Color3.fromRGB(80, 80, 95), bar = Color3.fromRGB(60, 60, 75),
+    danger = Color3.fromRGB(200, 70, 70),
+}
+
+local function mk(class, props, parent)
+    local o = Instance.new(class)
+    for k, v in pairs(props or {}) do
+        o[k] = v
+    end
+    if parent then
+        o.Parent = parent
+    end
+    return o
+end
+local function corner(o, r)
+    mk("UICorner", { CornerRadius = UDim.new(0, r or 8) }, o)
+end
+
+local gui = mk("ScreenGui", {
+    Name = HttpService:GenerateGUID(false), ResetOnSpawn = false, IgnoreGuiInset = true,
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 999,
+})
+local parented = pcall(function()
+    gui.Parent = pickParent()
+end)
+if not parented or not gui.Parent then
+    gui.Parent = LP:WaitForChild("PlayerGui")
+end
+
+local cam0 = workspace.CurrentCamera
+local vp = cam0 and cam0.ViewportSize or Vector2.new(800, 400)
+local W = math.clamp(vp.X - 24, 270, 350)
+local H = math.clamp(vp.Y - 80, 240, 440)
+
+local win = mk("Frame", {
+    Size = UDim2.fromOffset(W, H), Position = UDim2.new(0.5, -W / 2, 0.5, -H / 2),
+    BackgroundColor3 = C.bg, BorderSizePixel = 0, Visible = true,
+}, gui)
+corner(win, 12)
+mk("UIStroke", { Color = Color3.fromRGB(60, 60, 78), Thickness = 1 }, win)
+
+local titleBar = mk("Frame", { Size = UDim2.new(1, 0, 0, 38), BackgroundColor3 = C.title, BorderSizePixel = 0 }, win)
+corner(titleBar, 12)
+mk("TextLabel", {
+    BackgroundTransparency = 1, Position = UDim2.fromOffset(12, 0), Size = UDim2.new(1, -60, 1, 0),
+    Text = "Bendy Toolkit  (ลากเพื่อย้าย)", TextColor3 = C.text, Font = Enum.Font.GothamBold, TextSize = 14,
+    TextXAlignment = Enum.TextXAlignment.Left,
+}, titleBar)
+local closeBtn = mk("TextButton", {
+    Size = UDim2.fromOffset(38, 38), Position = UDim2.new(1, -38, 0, 0), BackgroundTransparency = 1,
+    Text = "✕", TextColor3 = C.text, Font = Enum.Font.GothamBold, TextSize = 16,
+}, titleBar)
+
+local statusLabel = mk("TextLabel", {
+    Size = UDim2.new(1, -16, 0, 22), Position = UDim2.new(0, 8, 1, -24), BackgroundTransparency = 1,
+    Text = "พร้อมใช้งาน", TextColor3 = C.dim, Font = Enum.Font.Gotham, TextSize = 11,
+    TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+}, win)
+
+local tabBar = mk("Frame", { Position = UDim2.fromOffset(6, 42), Size = UDim2.new(1, -12, 0, 34), BackgroundTransparency = 1 }, win)
+mk("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4) }, tabBar)
+
+local pages, tabButtons = {}, {}
+local function showTab(name)
+    for n, p in pairs(pages) do
+        p.Visible = (n == name)
+    end
+    for n, b in pairs(tabButtons) do
+        b.BackgroundColor3 = (n == name) and C.accent or C.row
+    end
+end
+
+local function newPage(name, label)
+    local btn = mk("TextButton", {
+        Size = UDim2.new(0.25, -3, 1, 0), BackgroundColor3 = C.row, Text = label, TextColor3 = C.text,
+        Font = Enum.Font.GothamMedium, TextSize = 12, AutoButtonColor = false,
+    }, tabBar)
+    corner(btn)
+    local page = mk("ScrollingFrame", {
+        Position = UDim2.fromOffset(6, 80), Size = UDim2.new(1, -12, 1, -108), BackgroundTransparency = 1,
+        BorderSizePixel = 0, ScrollBarThickness = 4, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+        Visible = false,
+    }, win)
+    mk("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, page)
+    mk("UIPadding", { PaddingRight = UDim.new(0, 6), PaddingBottom = UDim.new(0, 8) }, page)
+    pages[name], tabButtons[name] = page, btn
+    btn.Activated:Connect(function()
+        showTab(name)
+    end)
+    return page
+end
+
+local function Note(page, text, color)
+    return mk("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Text = text,
+        TextColor3 = color or C.dim, Font = Enum.Font.Gotham, TextSize = 11, TextWrapped = true,
+        TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
+    }, page)
+end
+
+local function Header(page, text)
+    mk("TextLabel", {
+        Size = UDim2.new(1, 0, 0, 22), BackgroundTransparency = 1, Text = text, TextColor3 = C.accent,
+        Font = Enum.Font.GothamBold, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left,
+    }, page)
+end
+
+local function Toggle(page, text, key)
+    local btn = mk("TextButton", { Size = UDim2.new(1, 0, 0, 40), BackgroundColor3 = C.row, Text = "", AutoButtonColor = false }, page)
+    corner(btn)
+    mk("TextLabel", {
+        BackgroundTransparency = 1, Position = UDim2.fromOffset(10, 0), Size = UDim2.new(1, -70, 1, 0), Text = text,
+        TextColor3 = C.text, Font = Enum.Font.GothamMedium, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left,
+        TextWrapped = true,
+    }, btn)
+    local pill = mk("Frame", {
+        AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -10, 0.5, 0), Size = UDim2.fromOffset(46, 24), BackgroundColor3 = C.off,
+    }, btn)
+    corner(pill, 12)
+    local dot = mk("Frame", {
+        AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 3, 0.5, 0), Size = UDim2.fromOffset(18, 18),
+        BackgroundColor3 = Color3.new(1, 1, 1),
+    }, pill)
+    corner(dot, 9)
+    local function refresh()
+        local on = CFG[key]
+        pill.BackgroundColor3 = on and C.on or C.off
+        dot.Position = on and UDim2.new(1, -21, 0.5, 0) or UDim2.new(0, 3, 0.5, 0)
+    end
+    sub(key, refresh)
+    refresh()
+    btn.Activated:Connect(function()
+        set(key, not CFG[key])
+    end)
+end
+
+local function Button(page, text, fn, color)
+    local b = mk("TextButton", {
+        Size = UDim2.new(1, 0, 0, 38), BackgroundColor3 = color or C.accent, Text = text, TextColor3 = Color3.new(1, 1, 1),
+        Font = Enum.Font.GothamBold, TextSize = 13,
+    }, page)
+    corner(b)
+    b.Activated:Connect(function()
+        pcall(fn)
+    end)
+    return b
+end
+
+local function Slider(page, text, key, min, max, step, fmt)
+    local row = mk("Frame", { Size = UDim2.new(1, 0, 0, 62), BackgroundColor3 = C.row }, page)
+    corner(row)
+    mk("TextLabel", {
+        BackgroundTransparency = 1, Position = UDim2.fromOffset(10, 4), Size = UDim2.new(1, -110, 0, 20), Text = text,
+        TextColor3 = C.text, Font = Enum.Font.GothamMedium, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left,
+    }, row)
+    local val = mk("TextLabel", {
+        BackgroundTransparency = 1, Position = UDim2.new(1, -100, 0, 4), Size = UDim2.fromOffset(90, 20),
+        TextColor3 = C.accent, Font = Enum.Font.GothamBold, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Right,
+    }, row)
+    local bar = mk("Frame", { Position = UDim2.new(0, 48, 0, 40), Size = UDim2.new(1, -96, 0, 8), BackgroundColor3 = C.bar }, row)
+    corner(bar, 4)
+    local fill = mk("Frame", { Size = UDim2.fromScale(0, 1), BackgroundColor3 = C.accent }, bar)
+    corner(fill, 4)
+    local knob = mk("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0, 0.5), Size = UDim2.fromOffset(20, 20),
+        BackgroundColor3 = Color3.new(1, 1, 1), ZIndex = 2,
+    }, bar)
+    corner(knob, 10)
+    local function stepBtn(txt, pos)
+        local b = mk("TextButton", {
+            Position = pos, Size = UDim2.fromOffset(36, 30), BackgroundColor3 = C.bar, Text = txt, TextColor3 = C.text,
+            Font = Enum.Font.GothamBold, TextSize = 18,
+        }, row)
+        corner(b, 6)
+        return b
+    end
+    local minus = stepBtn("−", UDim2.fromOffset(6, 29))
+    local plus = stepBtn("+", UDim2.new(1, -42, 0, 29))
+    local hit = mk("TextButton", {
+        BackgroundTransparency = 1, Text = "", Position = UDim2.new(0, 48, 0, 26), Size = UDim2.new(1, -96, 0, 34), ZIndex = 3,
+    }, row)
+    local function refresh()
+        local v = CFG[key]
+        local rel = math.clamp((v - min) / (max - min), 0, 1)
+        fill.Size = UDim2.fromScale(rel, 1)
+        knob.Position = UDim2.fromScale(rel, 0.5)
+        val.Text = string.format(fmt or "%.2f", v)
+    end
+    local function setV(v)
+        v = math.clamp(math.floor(v / step + 0.5) * step, min, max)
+        set(key, v)
+    end
+    sub(key, refresh)
+    refresh()
+    local dragging = false
+    local function fromX(x)
+        local rel = math.clamp((x - bar.AbsolutePosition.X) / math.max(bar.AbsoluteSize.X, 1), 0, 1)
+        setV(min + (max - min) * rel)
+    end
+    hit.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            fromX(input.Position.X)
+            local c
+            c = input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                    c:Disconnect()
+                end
+            end)
+        end
+    end)
+    keep(UIS.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            fromX(input.Position.X)
+        end
+    end))
+    minus.Activated:Connect(function()
+        setV(CFG[key] - step)
+    end)
+    plus.Activated:Connect(function()
+        setV(CFG[key] + step)
+    end)
+end
+
+local function makeDraggable(handle, target, onClick)
+    local dragging, moved, dragStart, startPos = false, false, nil, nil
+    handle.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging, moved = true, false
+            dragStart, startPos = input.Position, target.Position
+            local c
+            c = input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                    c:Disconnect()
+                    if not moved and onClick then
+                        onClick()
+                    end
+                end
+            end)
+        end
+    end)
+    keep(UIS.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            local d = input.Position - dragStart
+            if d.Magnitude > 8 then
+                moved = true
+            end
+            if moved then
+                target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+            end
+        end
+    end))
+end
+makeDraggable(titleBar, win)
+
+------------------------------------------------------------------ หน้า NPC
+local pNpc = newPage("npc", "NPC")
+local pullLbl = Note(pNpc, "-", C.text)
+Button(pNpc, "ดึง NPC ทั้งหมดมาตรงหน้า", startPull)
+Button(pNpc, "ปล่อย (ให้ AI ทำงานต่อ)", function()
+    releasePull(false)
+end, C.row)
+Button(pNpc, "ปล่อย + ส่งกลับตำแหน่งเดิม", function()
+    releasePull(true)
+end, C.row)
+Slider(pNpc, "ระยะจากตัวเรา (studs)", "PullDist", 5, 60, 1, "%d")
+Slider(pNpc, "ช่องว่างระหว่างตัว", "PullGap", 0, 6, 0.5, "%.1f")
+Slider(pNpc, "จำนวนสูงสุด", "PullMax", 1, 80, 1, "%d")
+Toggle(pNpc, "หยุด AI ตัวที่ถูกดึง (เดิน=0)", "PullFreeze")
+Note(pNpc, "ดึงตัวที่ใกล้เราก่อน เรียงเป็นตารางหันหน้าเข้าหาเรา ตรึงตำแหน่งไว้จนกด 'ปล่อย' · NPC ตรวจจากโมเดลที่มี NPCFaction หรือ Humanoid (ไม่รวมผู้เล่น) · คนอื่นเห็นด้วยก็ต่อเมื่อเราเป็น owner ของตัวนั้น (ดูตัวเลขสถานะด้านบน)")
+
+------------------------------------------------------------------ หน้าจับของ
+local pGrab = newPage("grab", "จับของ")
+Toggle(pGrab, "โหมดจับ (แตะที่ของ/NPC)", "Grab")
+local grabLbl = Note(pGrab, "-", C.text)
+Button(pGrab, "จับของที่เพิ่งเสกล่าสุด", function()
+    set("Grab", true)
+    grabLatest()
+end)
+Button(pGrab, "วางล็อกตรงนี้", dropHere, C.row)
+Button(pGrab, "ปล่อย", releaseGrab, C.row)
+Slider(pGrab, "ระยะถือหน้าจอ (studs)", "GrabDist", 4, 40, 1, "%d")
+Slider(pGrab, "ระยะจับสูงสุด (studs)", "GrabRange", 20, 400, 10, "%d")
+Toggle(pGrab, "ช่วยเล็ง (แตะใกล้ของก็จับได้)", "GrabAssist")
+Toggle(pGrab, "จับ NPC ด้วย", "GrabIncludeNpc")
+Toggle(pGrab, "จับของที่ Anchored ด้วย (เห็นเฉพาะเรา)", "GrabAnchored")
+Toggle(pGrab, "แตะพื้นเพื่อวางของที่ถือ", "GrabTapPlace")
+Toggle(pGrab, "ดึงมาชิดตัวก่อนเพื่อแย่ง owner", "GrabClaim")
+Note(pGrab, "แตะที่ของที่ขยับได้ (ไม่ Anchored) รวมของที่ถูกเสกออกมา แล้วหมุนกล้องเพื่อพาไป แตะพื้นเพื่อวาง · ของที่ลอยเร็ว/เล็กให้ใช้ 'จับของที่เพิ่งเสกล่าสุด' หรือเปิดช่วยเล็ง · คนอื่นเห็นการขยับเมื่อสถานะเป็น owner ✓ เท่านั้น")
+
+------------------------------------------------------------------ หน้า Hitbox
+local pHit = newPage("hit", "Hitbox")
+local hitLbl = Note(pHit, "-", C.text)
+Header(pHit, "อาวุธระยะประชิด (ที่ถืออยู่)")
+Toggle(pHit, "ขยายอาวุธที่ถือ", "MeleeOn")
+Slider(pHit, "ขนาดอาวุธ ×", "MeleeMult", 1, 6, 0.1, "%.1fx")
+Header(pHit, "กระสุน / วัตถุที่ยิงหรือเสกออกมา")
+Toggle(pHit, "ขยายกระสุนที่เราสร้าง", "ProjOn")
+Slider(pHit, "ขนาดกระสุน ×", "ProjMult", 1, 6, 0.1, "%.1fx")
+Slider(pHit, "ช่วงเวลาหลังกดใช้งาน (วินาที)", "ProjWindow", 0.5, 5, 0.5, "%.1f s")
+Header(pHit, "ลำตัวเรา (เสี่ยง: NPC แตะโดนง่ายขึ้นด้วย)")
+Toggle(pHit, "ขยายลำตัว (แนวนอน)", "BodyOn")
+Slider(pHit, "ขนาดลำตัว ×", "BodyMult", 1, 4, 0.1, "%.1fx")
+Header(pHit, "แสดงผล")
+Toggle(pHit, "แสดงกรอบ hitbox ที่ขยาย", "ShowBox")
+Slider(pHit, "ขนาดสูงสุดต่อด้าน (studs)", "MaxDim", 10, 100, 5, "%d")
+Note(pHit, "ทำงานกับอาวุธที่ตรวจด้วย Touched และกระสุนที่เป็นชิ้นส่วนจริง · กระสุนแบบยิงเส้น (raycast) หรือกระสุนที่เซิร์ฟเวอร์สร้างและคุมฟิสิกส์เอง เปลี่ยนจากฝั่งเราไม่ได้ ดูตัวเลข 'เป็น owner' ว่าขยายแล้วมีผลหรือไม่ · ถ้ากระสุนชนตัวเราเองให้ลดขนาดลง")
+
+------------------------------------------------------------------ หน้า Config
+local pCfg = newPage("cfg", "ตั้งค่า")
+Button(pCfg, "บันทึกการตั้งค่า", function()
+    queueSave()
+    statusLabel.Text = writefile and "บันทึกแล้ว" or "executor ไม่รองรับ writefile"
+end)
+Button(pCfg, "รีเซ็ตเป็นค่าเริ่มต้น", function()
+    for k, v in pairs(DEFAULTS) do
+        if not VOLATILE[k] or k == "BodyOn" then
+            set(k, v)
+        end
+    end
+    statusLabel.Text = "รีเซ็ตแล้ว"
+end, C.row)
+Button(pCfg, "ปิดสคริปต์ (คืนค่าทุกอย่าง)", function()
+    cleanup()
+end, C.danger)
+Note(pCfg, "PC: RightShift = เมนู · มือถือ: ปุ่มลอยที่ขอบซ้าย (☰ เมนู / PULL ดึง-ปล่อย NPC / GRB เปิด-ปิดโหมดจับ) ลากย้ายได้")
+showTab("npc")
+
+------------------------------------------------------------------ ปุ่มลอย (มือถือ)
+local function floatBtn(text, y)
+    local b = mk("TextButton", {
+        Size = UDim2.fromOffset(46, 46), Position = UDim2.new(0, 8, 0.3, y), BackgroundColor3 = C.title, Text = text,
+        TextColor3 = C.text, Font = Enum.Font.GothamBold, TextSize = 12, AutoButtonColor = false, ZIndex = 5,
+    }, gui)
+    corner(b, 23)
+    mk("UIStroke", { Color = C.accent, Thickness = 1.5, Transparency = 0.3 }, b)
+    return b
+end
+local menuBtn = floatBtn("☰", 0)
+local pullBtn = floatBtn("PULL", 54)
+local grbBtn = floatBtn("GRB", 108)
+makeDraggable(menuBtn, menuBtn, function()
+    win.Visible = not win.Visible
+end)
+makeDraggable(pullBtn, pullBtn, function()
+    if pull.active then
+        releasePull(false)
+    else
+        startPull()
+    end
+end)
+makeDraggable(grbBtn, grbBtn, function()
+    set("Grab", not CFG.Grab)
+end)
+sub("Grab", function(on)
+    grbBtn.BackgroundColor3 = on and C.on or C.title
+end)
+keep(closeBtn.Activated:Connect(function()
+    win.Visible = false
+end))
+keep(UIS.InputBegan:Connect(function(input, processed)
+    if not processed and input.KeyCode == Enum.KeyCode.RightShift then
+        win.Visible = not win.Visible
+    end
+end))
+
+------------------------------------------------------------------
+-- MAIN LOOP
+------------------------------------------------------------------
+keep(RunService.RenderStepped:Connect(function()
+    if not alive then
+        return
+    end
+    pcall(pullPin)
+    pcall(holdStep)
+end))
+keep(RunService.Stepped:Connect(function()
+    if alive then
+        pcall(pullPin)
+        pcall(applyGrabPin)
+    end
+end))
+local uiAcc = 0
+keep(RunService.Heartbeat:Connect(function(dt)
+    if not alive then
+        return
+    end
+    pcall(pullPin)
+    pcall(applyGrabPin)
+    pcall(pullTick)
+    pcall(grabTick)
+    pcall(hitTick)
+    uiAcc = uiAcc + dt
+    if uiAcc >= 0.3 then
+        uiAcc = 0
+        pullLbl.Text = "สถานะ: " .. pullStatusText()
+        grabLbl.Text = "สถานะ: " .. grabStatusText()
+        hitLbl.Text = "สถานะ: " .. hitStatusText()
+    end
+end))
+
+------------------------------------------------------------------
+-- CLEANUP
+------------------------------------------------------------------
+cleanup = function()
+    alive = false
+    for _, c in ipairs(conns) do
+        pcall(function()
+            c:Disconnect()
+        end)
+    end
+    conns = {}
+    pcall(releasePull, false)
+    pcall(releaseGrab)
+    pcall(restoreAllScale)
+    pcall(function()
+        gui:Destroy()
+    end)
+    if env.__BENDY_TK_CLEANUP == cleanup then
+        env.__BENDY_TK_CLEANUP = nil
+    end
+end
+env.__BENDY_TK_CLEANUP = cleanup
+
+print("[Bendy-Toolkit] โหลดแล้ว · ปุ่มลอย ☰ / PULL / GRB ที่ขอบซ้ายจอ")
